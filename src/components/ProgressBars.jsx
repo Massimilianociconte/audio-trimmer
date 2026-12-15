@@ -292,14 +292,14 @@ function BackgroundNote({ background, wakeHeld }) {
         </>
       ) : (
         <p className="helper-text">
-          Puoi usare altre app o spegnere lo schermo: il taglio continua in background, più lentamente, e
-          l’avanzamento resta nella notifica «Audio Cutter». Musica o video in altre app lo mettono in pausa.
+          Puoi cambiare scheda, usare altre app o spegnere lo schermo: il taglio continua in background, più lentamente, e
+          l’avanzamento resta nella notifica «Audio Cutter». Musica o video in altre schede o app lo mettono in pausa.
         </p>
       )}
       <label className="check-row">
         <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />
         <span>
-          Continua anche con l’app in background <em>(notifica visibile; ferma la musica di altre app)</em>
+          Continua anche in un’altra scheda o app <em>(notifica visibile; ferma la musica di altre app)</em>
         </span>
       </label>
     </>
@@ -362,7 +362,7 @@ export function ExportProgressBar({ detail, engineInfo, wakeHeld, touchUi = fals
         </ol>
       ) : null}
 
-      {touchUi && background?.supported ? (
+      {background?.supported ? (
         <BackgroundNote background={background} wakeHeld={wakeHeld} />
       ) : touchUi ? (
         // iPad e Android sospendono le pagine in secondo piano: nessuna API web

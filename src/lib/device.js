@@ -30,23 +30,46 @@ export function isIOS(env = globalThis) {
   return false;
 }
 
-export function isAndroid(env = globalThis) {
-  if (/Android/.test(getUserAgent(env))) {
-    return true;
-  }
-  // Tablet Android in modalità desktop (Samsung DeX, "sito desktop"): l'UA
-  // diventa Linux X11 senza "Android", ma UA-CH platform resta "Android".
-  // Un desktop vero (Windows/macOS/Linux) non dichiara mai platform Android.
+export function isCoarsePointer(env = globalThis) {
   try {
-    return env?.navigator?.userAgentData?.platform === 'Android';
+    return Boolean(env?.matchMedia?.('(pointer: coarse)')?.matches);
   } catch {
     return false;
   }
 }
 
-export function isCoarsePointer(env = globalThis) {
+export function isAnyCoarsePointer(env = globalThis) {
   try {
-    return Boolean(env?.matchMedia?.('(pointer: coarse)')?.matches);
+    return Boolean(env?.matchMedia?.('(any-pointer: coarse)')?.matches);
+  } catch {
+    return false;
+  }
+}
+
+export function isAndroid(env = globalThis) {
+  const ua = getUserAgent(env);
+  if (/Android/.test(ua)) {
+    return true;
+  }
+  try {
+    if (env?.navigator?.userAgentData?.platform === 'Android') {
+      return true;
+    }
+    // Chrome sui tablet Android >= 10" (es. Samsung Galaxy Tab S8) attiva
+    // «Sito desktop» di default: sia UA (X11; Linux x86_64) sia UA-CH platform
+    // diventano «Linux» invece di «Android». Su un PC Linux vero il puntatore
+    // primario è «fine» (mouse/trackpad) e la platform è x86_64; su un tablet
+    // Android il puntatore primario è «coarse» (touch) oppure la platform è
+    // Linux ARM con touch (anche con tastiera/trackpad/DeX collegati).
+    if (!/\bLinux\b/.test(ua) || /\bCrOS\b/.test(ua) || isIOS(env)) {
+      return false;
+    }
+    if (isCoarsePointer(env)) {
+      return true;
+    }
+    const platform = String(env?.navigator?.platform ?? '');
+    const maxTouch = Number(env?.navigator?.maxTouchPoints ?? 0);
+    return maxTouch > 0 && /\b(?:arm|aarch64)\b/i.test(platform);
   } catch {
     return false;
   }

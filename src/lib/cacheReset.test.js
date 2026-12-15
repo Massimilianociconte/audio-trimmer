@@ -60,6 +60,43 @@ describe('hardResetApp', () => {
     ]);
     assert.match(globalThis.window.location.href, /^\.\/\?reset=\d+$/);
   });
+
+  it('su origin condiviso (es. GitHub Pages) preserva cache e SW di altre app come StudyOS', async () => {
+    const deleted = [];
+    const unregistered = [];
+    stubGlobal('window', { location: { href: 'https://massimilianociconte.github.io/audio-trimmer/' } });
+    stubGlobal('caches', {
+      deleted,
+      async keys() {
+        return [
+          'workbox-precache-v2-https://massimilianociconte.github.io/audio-trimmer/',
+          'workbox-precache-v2-https://massimilianociconte.github.io/StudyOS/',
+          'audio-cutter-ffmpeg-wasm-v3',
+          'other-cache',
+        ];
+      },
+      async delete(key) {
+        deleted.push(key);
+        return true;
+      },
+    });
+    stubGlobal('navigator', {
+      serviceWorker: {
+        async getRegistrations() {
+          return [
+            { scope: 'https://massimilianociconte.github.io/audio-trimmer/', unregister: async () => { unregistered.push('audio-trimmer'); return true; } },
+            { scope: 'https://massimilianociconte.github.io/StudyOS/', unregister: async () => { unregistered.push('StudyOS'); return true; } },
+          ];
+        },
+      },
+    });
+    await hardResetApp();
+    assert.deepEqual(deleted.sort(), [
+      'audio-cutter-ffmpeg-wasm-v3',
+      'workbox-precache-v2-https://massimilianociconte.github.io/audio-trimmer/',
+    ]);
+    assert.deepEqual(unregistered, ['audio-trimmer']);
+  });
 });
 
 describe('writeBlobToFileHandle', () => {

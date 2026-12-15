@@ -29,6 +29,8 @@ export function useBackgroundWork({ active, meta, outcomeRef }) {
   metaRef.current = meta;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
 
   const getSession = useCallback(() => {
     if (!sessionRef.current) {
@@ -36,6 +38,32 @@ export function useBackgroundWork({ active, meta, outcomeRef }) {
     }
     return sessionRef.current;
   }, []);
+
+  // Avvio sincrono dentro il gesto utente (click su «Taglia e scarica»,
+  // PRIMA di showSaveFilePicker / DocumentsUI che consumano l'attivazione e
+  // portano Chrome momentaneamente in background).
+  const startNow = useCallback((initialMeta) => {
+    if (!supported || !enabledRef.current) return;
+    const session = getSession();
+    const current = session.state();
+    const nextMeta = initialMeta ?? metaRef.current ?? { title: 'Taglio in corso…', artist: 'Audio Cutter' };
+    if (current === 'off' || current === 'finished') {
+      session.start(nextMeta);
+    } else if (current === 'blocked' || current === 'interrupted') {
+      session.update(nextMeta, { force: true });
+      session.resume();
+    } else if (initialMeta) {
+      session.update(initialMeta, { force: true });
+    }
+  }, [supported, getSession]);
+
+  const clearNow = useCallback(() => {
+    if (!supported) return;
+    const session = sessionRef.current;
+    if (session && session.state() !== 'off') {
+      session.clear();
+    }
+  }, [supported]);
 
   useEffect(() => {
     if (!supported) {
@@ -79,11 +107,20 @@ export function useBackgroundWork({ active, meta, outcomeRef }) {
     if (!supported) {
       return undefined;
     }
-    // Tornati nell'app a lavoro finito: la notifica con l'esito non serve più.
     const onVisibility = () => {
-      if (document.visibilityState !== 'visible' || activeRef.current) return;
+      if (document.visibilityState !== 'visible') return;
       const session = sessionRef.current;
-      if (session && session.state() !== 'off') session.clear();
+      if (!session) return;
+      // Tornati nell'app a lavoro finito: la notifica con l'esito non serve più.
+      if (!activeRef.current) {
+        if (session.state() !== 'off') session.clear();
+        return;
+      }
+      // Ritorno da Android DocumentsUI (showSaveFilePicker): se play() era
+      // stato bloccato durante la transizione fuori da Chrome, riprova subito.
+      if (enabledRef.current && session.state() === 'blocked') {
+        session.resume();
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
@@ -103,5 +140,5 @@ export function useBackgroundWork({ active, meta, outcomeRef }) {
     sessionRef.current?.resume();
   }, []);
 
-  return { supported, enabled, setEnabled, state, resume };
+  return { supported, enabled, setEnabled, state, resume, startNow, clearNow };
 }

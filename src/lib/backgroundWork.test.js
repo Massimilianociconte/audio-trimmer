@@ -61,9 +61,40 @@ test('buildKeepAliveWav: il loop non ha scatti (numero intero di periodi)', () =
   assert.equal(samples.length, sampleRate * seconds);
 });
 
-test('canWorkInBackground: solo Android con audio HTML; iPad e desktop restano come prima', () => {
+test('canWorkInBackground: Android (anche Sito desktop su Tab S8); iPad e desktop restano come prima', () => {
   const base = { Audio: class {}, Blob: class {}, URL: { createObjectURL: () => 'blob:x' } };
   assert.equal(canWorkInBackground({ ...base, navigator: { userAgent: ANDROID_UA } }), true);
+  // Galaxy Tab S8 in Chrome "Sito desktop" (UA e UA-CH diventano Linux)
+  assert.equal(canWorkInBackground({
+    ...base,
+    navigator: {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/157.0.0.0 Safari/537.36',
+      userAgentData: { platform: 'Linux', mobile: false },
+      maxTouchPoints: 5,
+    },
+    matchMedia: (q) => ({ matches: String(q).includes('coarse') }),
+  }), true);
+  // Galaxy Tab S8 in "Sito desktop" con tastiera/trackpad collegati (pointer fine, any-pointer coarse)
+  assert.equal(canWorkInBackground({
+    ...base,
+    navigator: {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/157.0.0.0 Safari/537.36',
+      userAgentData: { platform: 'Linux', mobile: false },
+      maxTouchPoints: 5,
+    },
+    matchMedia: (q) => ({ matches: q === '(any-pointer: coarse)' }),
+  }), true);
+  // Desktop Linux senza touch e ChromeOS: resta false
+  assert.equal(canWorkInBackground({
+    ...base,
+    navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/157.0.0.0', maxTouchPoints: 0 },
+    matchMedia: () => ({ matches: false }),
+  }), false);
+  assert.equal(canWorkInBackground({
+    ...base,
+    navigator: { userAgent: 'Mozilla/5.0 (X11; CrOS x86_64) Chrome/157.0.0.0', maxTouchPoints: 10 },
+    matchMedia: () => ({ matches: true }),
+  }), false);
   assert.equal(canWorkInBackground({ ...base, navigator: { userAgent: IPAD_UA, maxTouchPoints: 5 } }), false);
   assert.equal(canWorkInBackground({ ...base, navigator: { userAgent: DESKTOP_UA } }), false);
   assert.equal(canWorkInBackground({ navigator: { userAgent: ANDROID_UA } }), false);
@@ -257,6 +288,30 @@ test('sessione: clear durante il lavoro non lascia stati «interrupted» né URL
   await flush();
   assert.equal(session.state(), 'running');
   assert.equal(fake.created.length, 2);
+});
+
+test('sessione: start ripetuto mentre già attiva aggiorna solo i metadati senza ricreare l’audio', async () => {
+  const fake = fakeEnv();
+  const session = createBackgroundSession({ env: fake.env });
+  session.start({ title: 'Preparo…', artist: '2 parti' });
+  await flush();
+  session.start({ title: 'Taglio in corso · 5%', artist: 'Parte 1 di 2' });
+  await flush();
+  assert.equal(fake.created.length, 1);
+  assert.equal(session.state(), 'running');
+  assert.equal(fake.mediaSession.metadata.title, 'Taglio in corso · 5%');
+});
+
+test('sessione: se il browser emette ended nonostante loop, il tono riparte', async () => {
+  const fake = fakeEnv();
+  const session = createBackgroundSession({ env: fake.env });
+  session.start({ title: 'A', artist: 'x' });
+  await flush();
+  fake.created[0].paused = true;
+  fake.created[0].emit('ended');
+  await flush();
+  assert.equal(fake.created[0].paused, false);
+  assert.equal(session.state(), 'running');
 });
 
 test('sessione: senza Media Session il tono funziona lo stesso', async () => {

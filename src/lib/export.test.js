@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   buildExportArgs,
   buildSegmentFileName,
   canFastCopy,
   describeFfmpegFailure,
+  detectAudioContainer,
+  detectAudioContainerFromBytes,
   estimateExportBytes,
   getExportFormat,
+  isFastCopyIncompatibleError,
   naturalCopyFormat,
   sanitizeFileName,
 } from './export.js';
@@ -314,6 +319,67 @@ test('describeFfmpegFailure maps common ffmpeg errors to readable text', () => {
   assert.match(describeFfmpegFailure('Stream map \'0:a:0\' matches no streams.'), /traccia audio/);
   assert.match(describeFfmpegFailure('Cannot enlarge memory arrays'), /Memoria/);
   assert.match(describeFfmpegFailure('in.m4a: Invalid data found when processing input'), /danneggiato/);
+  assert.match(
+    describeFfmpegFailure('[mp3 @ 0x1] Invalid audio stream. Exactly one MP3 audio stream is required.'),
+    /Converti/,
+  );
   assert.equal(describeFfmpegFailure('all good'), '');
   assert.equal(describeFfmpegFailure(null), '');
+});
+
+test('isFastCopyIncompatibleError recognizes muxer and codec copy failures', () => {
+  assert.equal(isFastCopyIncompatibleError('[mp3 @ 0x1] Invalid audio stream. Exactly one MP3 audio stream is required.'), true);
+  assert.equal(isFastCopyIncompatibleError('[out#0/mp3] Could not write header (incorrect codec parameters ?): Invalid argument'), true);
+  assert.equal(isFastCopyIncompatibleError('Could not find tag for codec opus in stream #0, codec not currently supported in container'), true);
+  assert.equal(isFastCopyIncompatibleError('Cannot enlarge memory arrays'), false);
+  assert.equal(isFastCopyIncompatibleError(''), false);
+});
+
+test('detectAudioContainer identifies real MP3/M4A fixtures and common containers by magic bytes', async () => {
+  const mp3Path = fileURLToPath(new URL('./__fixtures__/tono-3s.mp3', import.meta.url));
+  const m4aPath = fileURLToPath(new URL('./__fixtures__/tono-3s.m4a', import.meta.url));
+  const mp3Blob = new Blob([readFileSync(mp3Path)]);
+  const m4aBlob = new Blob([readFileSync(m4aPath)]);
+  assert.equal(await detectAudioContainer(mp3Blob), 'mp3');
+  assert.equal(await detectAudioContainer(m4aBlob), 'mp4');
+
+  // MP3 con copertina ID3v2 > 64 KB: legge i fotogrammi subito dopo il tag
+  const id3Payload = 70000;
+  const syncsafe = [
+    (id3Payload >> 21) & 0x7f,
+    (id3Payload >> 14) & 0x7f,
+    (id3Payload >> 7) & 0x7f,
+    id3Payload & 0x7f,
+  ];
+  const mp3Bytes = readFileSync(mp3Path);
+  const bigId3 = new Uint8Array(10 + id3Payload + mp3Bytes.length);
+  bigId3.set([0x49, 0x44, 0x33, 3, 0, 0, ...syncsafe], 0);
+  bigId3.set(mp3Bytes, 10 + id3Payload);
+  assert.equal(await detectAudioContainer(new Blob([bigId3])), 'mp3');
+
+  const ascii = (str) => Uint8Array.from(str, (ch) => ch.charCodeAt(0));
+  assert.equal(detectAudioContainerFromBytes(ascii('RIFF1234WAVEfmt ')), 'wav');
+  assert.equal(detectAudioContainerFromBytes(ascii('OggS\x00\x02\x00\x00\x00\x00\x00\x00')), 'ogg');
+  assert.equal(detectAudioContainerFromBytes(ascii('fLaC\x00\x00\x00\x22\x10\x00\x10\x00')), 'flac');
+  assert.equal(detectAudioContainerFromBytes(Uint8Array.of(0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0)), 'webm');
+
+  // MPEG-1 Layer II (MP2) 128 kbps 44100 Hz: frame length = floor(144*128000/44100) = 417
+  const mp2 = new Uint8Array(900);
+  mp2.set([0xff, 0xfd, 0x80, 0x00], 0);
+  mp2.set([0xff, 0xfd, 0x80, 0x00], 417);
+  assert.equal(detectAudioContainerFromBytes(mp2), 'mp2');
+});
+
+test('naturalCopyFormat and canFastCopy trust detected container over misleading extension', () => {
+  // File M4A/MP2/WAV rinominato .mp3: non tenta più copia MP3 destinata a fallire
+  assert.equal(naturalCopyFormat('.mp3', 'mp4'), 'm4a');
+  assert.equal(canFastCopy({ formatId: 'mp3', sourceExtension: '.mp3', detectedContainer: 'mp4' }), false);
+  assert.equal(canFastCopy({ formatId: 'm4a', sourceExtension: '.mp3', detectedContainer: 'mp4' }), true);
+  assert.equal(naturalCopyFormat('.mp3', 'mp2'), null);
+  assert.equal(naturalCopyFormat('.mp3', 'wav'), null);
+  assert.equal(naturalCopyFormat('.mp3', 'ogg'), null);
+  assert.equal(canFastCopy({ formatId: 'mp3', sourceExtension: '.mp3', detectedContainer: 'wav' }), false);
+  // Vero MP3 (anche rinominato .audio) o contenitore sconosciuto (fallback estensione)
+  assert.equal(naturalCopyFormat('.audio', 'mp3'), 'mp3');
+  assert.equal(naturalCopyFormat('.mp3', null), 'mp3');
 });

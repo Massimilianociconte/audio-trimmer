@@ -18,16 +18,25 @@
  *
  * iPad/iPhone e desktop non lo usano: comportamento invariato.
  */
-import { isAndroid, isIOS } from './device.js';
+import { getUserAgent, isAndroid, isAnyCoarsePointer, isIOS } from './device.js';
 
 export const CHROME_SILENCE_THRESHOLD_DBFS = -72.24719896;
 export const KEEP_ALIVE_TONE = Object.freeze({ sampleRate: 8000, seconds: 10, frequency: 30, peakDbfs: -50 });
 const METADATA_INTERVAL_MS = 4000;
 const ACTIONS = ['play', 'pause', 'stop'];
 
+function isAndroidDesktopTablet(env) {
+  const ua = getUserAgent(env);
+  if (!/\bLinux\b/.test(ua) || /\bCrOS\b/.test(ua) || isIOS(env)) {
+    return false;
+  }
+  const maxTouch = Number(env?.navigator?.maxTouchPoints ?? 0);
+  return maxTouch > 1 && isAnyCoarsePointer(env);
+}
+
 export function canWorkInBackground(env = globalThis) {
   try {
-    return isAndroid(env)
+    return (isAndroid(env) || isAndroidDesktopTablet(env))
       && !isIOS(env)
       && typeof env?.Audio === 'function'
       && typeof env?.Blob === 'function'
@@ -141,6 +150,11 @@ export function createBackgroundSession({ env = globalThis, onChange = () => {},
   const onPlaying = () => {
     if (wanted) setState('running');
   };
+  const onEnded = () => {
+    if (wanted && !ownPause) {
+      play();
+    }
+  };
 
   const ensureAudio = () => {
     if (audio) return audio;
@@ -152,6 +166,7 @@ export function createBackgroundSession({ env = globalThis, onChange = () => {},
     audio.src = url;
     audio.addEventListener('pause', onPause);
     audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('ended', onEnded);
     return audio;
   };
 
@@ -200,6 +215,7 @@ export function createBackgroundSession({ env = globalThis, onChange = () => {},
       try {
         audio.removeEventListener('pause', onPause);
         audio.removeEventListener('playing', onPlaying);
+        audio.removeEventListener('ended', onEnded);
         audio.removeAttribute('src');
         audio.load();
       } catch {
@@ -243,6 +259,10 @@ export function createBackgroundSession({ env = globalThis, onChange = () => {},
   };
 
   function start(meta) {
+    if (wanted && (state === 'running' || state === 'starting')) {
+      if (meta) setMetadata(meta);
+      return;
+    }
     wanted = true;
     setMetadata(meta);
     setHandlers({ play: resume, pause: pauseByUser, stop: pauseByUser });

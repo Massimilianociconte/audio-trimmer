@@ -9,8 +9,10 @@ import {
   buildSegmentFileName,
   canFastCopy,
   describeFfmpegFailure,
+  detectAudioContainer,
   estimateExportBytes,
   getExportFormat,
+  isFastCopyIncompatibleError,
   naturalCopyFormat,
   sanitizeFileName,
 } from './lib/export.js';
@@ -514,7 +516,7 @@ export default function App() {
 
   const effectiveBaseName = baseNameOverride.trim() || audioFile?.baseName || 'audio';
   // Formato in cui la sorgente si taglia senza ricodifica (null = serve convertire).
-  const naturalFormatId = naturalCopyFormat(audioFile?.extension);
+  const naturalFormatId = naturalCopyFormat(audioFile?.extension, audioFile?.detectedContainer ?? null);
   const effectiveFastCopy = Boolean(fastCopy && naturalFormatId);
   const effectiveFormatId = effectiveFastCopy ? naturalFormatId : getExportFormat(exportFormat).id;
 
@@ -849,6 +851,8 @@ export default function App() {
         throw new Error('Durata non valida. Prova con un file audio differente.');
       }
 
+      const detectedContainer = await detectAudioContainer(file);
+      if (isStale()) return false;
       if (mountRef.current.blob && mountRef.current.blob !== file) {
         await releaseMount();
       }
@@ -863,6 +867,7 @@ export default function App() {
         baseName,
         duration,
         extension: outputExtension,
+        detectedContainer,
         formatLabel,
         mimeType,
         name: file.name,
@@ -900,7 +905,7 @@ export default function App() {
       // Default più veloce possibile: se la sorgente è già MP3/M4A si taglia
       // senza ricodifica (qualità identica, secondi invece di minuti), a meno
       // che l'utente non abbia scelto esplicitamente «Converti».
-      setFastCopy(loadSetting(SPEED_CHOICE_KEY, 'fast') !== 'convert' && Boolean(naturalCopyFormat(outputExtension)));
+      setFastCopy(loadSetting(SPEED_CHOICE_KEY, 'fast') !== 'convert' && Boolean(naturalCopyFormat(outputExtension, detectedContainer)));
       setFadeSeconds(0);
       setIsExporting(false);
       for (const url of lastResultUrlsRef.current) {
@@ -1694,7 +1699,7 @@ export default function App() {
   const longWorkRef = useRef(false);
   longWorkRef.current = longWorkActive;
   useEffect(() => {
-    if (!touchUi) {
+    if (!touchUi && !background.supported) {
       return undefined;
     }
     let hiddenAt = 0;
@@ -1749,7 +1754,7 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [touchUi, releaseIdleEngine, notify]);
+  }, [touchUi, background.supported, releaseIdleEngine, notify]);
 
   // Motore in background appena il file è pronto (e la forma d'onda ha finito
   // di decodificare, per non sommare i picchi di memoria): quando l'utente
@@ -1845,6 +1850,7 @@ export default function App() {
     isBusyRef.current = true;
     setIsBusy(true);
     setErrorText('');
+    background.startNow({ title, artist: 'Audio Cutter' });
     setTask({ kind, title, stage: 'engine', frac: null, detail: '', startedAt, speed: 0, etaMs: null });
     try {
       // Annullare durante il download del motore sblocca subito la UI senza
@@ -2082,6 +2088,7 @@ export default function App() {
           objectUrl: sourceAudio.objectUrl,
           blob: sourceAudio.blob,
           extension: sourceAudio.extension,
+          detectedContainer: sourceAudio.detectedContainer ?? null,
           duration: sourceAudio.duration,
           formatLabel: sourceAudio.formatLabel,
           mimeType: sourceAudio.mimeType,
@@ -2106,6 +2113,7 @@ export default function App() {
         ...sourceAudio,
         objectUrl: cleanedObjectUrl,
         extension: '.m4a',
+        detectedContainer: 'mp4',
         duration: newDuration,
         formatLabel: `${preset.label} · AAC ${preset.bitrateKbps}k${preset.mono ? ' mono' : ''}`,
         mimeType: 'audio/mp4',
@@ -2679,6 +2687,7 @@ export default function App() {
           ...audioFile,
           objectUrl: originalAudioBackup.objectUrl,
           extension: originalAudioBackup.extension,
+          detectedContainer: originalAudioBackup.detectedContainer ?? null,
           duration: originalAudioBackup.duration,
           formatLabel: originalAudioBackup.formatLabel,
           mimeType: originalAudioBackup.mimeType,
@@ -3016,26 +3025,42 @@ export default function App() {
     const region = { ...loopRegion };
     const selectionSeconds = region.end - region.start;
     const virtualName = `loop-${Date.now()}${format.extension}`;
-    const copy = effectiveFastCopy && canFastCopy({ formatId: format.id, sourceExtension: audioFile.extension });
+    const copy = effectiveFastCopy && canFastCopy({
+      formatId: format.id,
+      sourceExtension: audioFile.extension,
+      detectedContainer: audioFile.detectedContainer ?? null,
+    });
     setStatusText(`Esporto la selezione ${formatClock(region.start)} → ${formatClock(region.end)}…`);
     try {
       const blob = await runEngineTask(
         { kind: 'loop', title: `Esporto la selezione A-B (${formatClock(selectionSeconds)})`, durationSeconds: selectionSeconds },
         async ({ ffmpeg, inputPath, onProgress }) => {
           try {
-            const args = buildExportArgs({
-              segment: { start: region.start, duration: selectionSeconds },
-              inputName: inputPath,
-              outputName: virtualName,
-              formatId: format.id,
-              bitrateKbps: exportBitrate,
-              fastCopy: copy,
-              // Micro-fade anti-click sui confini A-B (20ms, inudibile come dissolvenza).
-              fadeSeconds: copy ? 0 : 0.02,
-            });
-            assertOutputBudget(copy ? audioFile.size * selectionSeconds / audioFile.duration : estimateExportBytes({ durationSeconds: selectionSeconds, bitrateKbps: exportBitrate, formatId: format.id }));
-            const result = await runFfmpeg(ffmpeg, args, { durationSeconds: selectionSeconds, onProgress, maxOutputBytes: outputMemoryPolicy().segmentBytes });
+            const runLoopAttempt = async (useFastCopy) => {
+              const args = buildExportArgs({
+                segment: { start: region.start, duration: selectionSeconds },
+                inputName: inputPath,
+                outputName: virtualName,
+                formatId: format.id,
+                bitrateKbps: exportBitrate,
+                fastCopy: useFastCopy,
+                // Micro-fade anti-click sui confini A-B (20ms, inudibile come dissolvenza).
+                fadeSeconds: useFastCopy ? 0 : 0.02,
+              });
+              assertOutputBudget(useFastCopy ? audioFile.size * selectionSeconds / audioFile.duration : estimateExportBytes({ durationSeconds: selectionSeconds, bitrateKbps: exportBitrate, formatId: format.id }));
+              return runFfmpeg(ffmpeg, args, { durationSeconds: selectionSeconds, onProgress, maxOutputBytes: outputMemoryPolicy().segmentBytes });
+            };
+            let result = await runLoopAttempt(copy);
+            if (result.exitCode !== 0 && copy && isFastCopyIncompatibleError(result.tailText)) {
+              console.warn('[ffmpeg] fastCopy selezione non compatibile, passo alla conversione:', result.tailText);
+              await safeDelete(ffmpeg, virtualName);
+              setStatusText(`Il file non supporta il taglio rapido: converto la selezione in ${format.label}…`);
+              result = await runLoopAttempt(false);
+            }
             if (result.exitCode !== 0) {
+              if (result.tailText) {
+                console.warn('[ffmpeg] export selezione fallito:', result.tailText);
+              }
               throw new Error(describeFfmpegFailure(result.tailText) || 'Export selezione non riuscito.');
             }
             const data = await readAudioOutput(ffmpeg, virtualName);
@@ -3070,7 +3095,11 @@ export default function App() {
     const format = getExportFormat(effectiveFormatId);
     const outputExtension = format.extension;
     // Copia senza ricodifica solo se il container lo permette DAVVERO (evita MP3 in .m4a corrotti).
-    const jobFastCopy = effectiveFastCopy && canFastCopy({ formatId: format.id, sourceExtension: audioFile.extension });
+    const jobFastCopy = effectiveFastCopy && canFastCopy({
+      formatId: format.id,
+      sourceExtension: audioFile.extension,
+      detectedContainer: audioFile.detectedContainer ?? null,
+    });
 
     setErrorText('');
     for (const url of lastResultUrlsRef.current) {
@@ -3162,6 +3191,11 @@ export default function App() {
       return;
     }
 
+    // Avvia il keep-alive audio SINCRONAMENTE nel tocco dell'utente (prima
+    // di showSaveFilePicker / DocumentsUI, che consumano l'attivazione e
+    // portano temporaneamente Chrome in secondo piano su Android).
+    background.startNow({ title: 'Preparo il taglio…', artist: `${jobSegments.length} parti da creare` });
+
     // Gli handle disco vanno chiesti NEL gesto utente, prima del lavoro pesante.
     let dirHandle = null;
     let zipFileHandle = null;
@@ -3181,6 +3215,7 @@ export default function App() {
         });
       }
     } catch (pickerError) {
+      background.clearNow();
       isBusyRef.current = false;
       if (pickerError?.name === 'AbortError') {
         setStatusText(destMode === 'folder' ? 'Scelta cartella annullata.' : 'Salvataggio annullato.');
@@ -3193,6 +3228,9 @@ export default function App() {
       );
       return;
     }
+
+    // Se DocumentsUI aveva sospeso o bloccato il tono durante la scelta del file, riparte subito.
+    background.startNow({ title: 'Preparo il motore…', artist: `${jobSegments.length} parti da creare` });
 
     const partStates = jobSegments.map(() => 'todo');
     const startedAt = Date.now();
@@ -3343,6 +3381,10 @@ export default function App() {
           : previous);
       };
 
+      let activeFastCopy = jobFastCopy;
+      let activeSpeedKey = speedKey;
+      let activeModeLabel = modeLabel;
+
       // Crea una parte su un motore. Sul principale: stessi passi ed errori di
       // sempre (motore da ricreare, parte fallita). Su un motore aggiuntivo
       // l'errore risale alla coda, che lo chiude e rifà la parte sul principale.
@@ -3352,67 +3394,111 @@ export default function App() {
         const callTimeoutMs = lane.main ? ENGINE_CALL_TIMEOUT_MS : HELPER_STALL_TIMEOUT_MS;
         const segment = jobSegments[index];
         const virtualName = buildVirtualSegmentName(runPrefix, index, outputExtension);
-        const args = buildExportArgs({
-          segment,
-          inputName: lane.path,
-          outputName: virtualName,
-          formatId: format.id,
-          bitrateKbps: jobBitrate,
-          fastCopy: jobFastCopy,
-          fadeSeconds: jobFade,
-        });
 
-        // Motore mobile: dimensione prevista dell'uscita (un'allocazione sola
-        // invece di decine). Nessun effetto sul motore desktop.
-        try {
-          await engineCall(engine, hintOutputBytes(
-            engine,
-            virtualName,
-            jobFastCopy
-              ? jobAudio.size * segment.duration / Math.max(0.001, jobAudio.duration || segment.duration)
-              : estimateExportBytes({ durationSeconds: segment.duration, bitrateKbps: jobBitrate, formatId: jobFormatId }),
-            memoryBudget.segmentBytes,
-          ), callTimeoutMs);
-        } catch (hintError) {
-          if (!hintError?.isTimeout) throw hintError;
-          if (lane.main) engineCrashed = true;
-          hintError.failedIndex = index;
-          throw hintError;
-        }
-
-        // Avanzamento intra-segmento reale (secondi di output scritti da ffmpeg).
-        let result;
-        if (lane.main) createdVirtualNames.push(virtualName);
-        try {
-          result = await runFfmpeg(engine, args, {
-            durationSeconds: segment.duration,
-            onProgress,
-            maxOutputBytes: memoryBudget.segmentBytes,
-            // Motore aggiuntivo fermo (worker morto senza avvisi): dopo 30 s
-            // attivi senza avanzamento la parte passa al principale.
-            stallTimeoutMs: lane.main ? undefined : HELPER_STALL_TIMEOUT_MS,
+        const runAttempt = async (useFastCopy) => {
+          const args = buildExportArgs({
+            segment,
+            inputName: lane.path,
+            outputName: virtualName,
+            formatId: format.id,
+            bitrateKbps: jobBitrate,
+            fastCopy: useFastCopy,
+            fadeSeconds: useFastCopy ? 0 : jobFade,
           });
-        } catch (execError) {
-          if (lane.main && !exportAbortRef.current) {
-            // Il worker è morto (OOM, abort wasm): va ricreato al prossimo uso.
-            engineCrashed = true;
+
+          // Motore mobile: dimensione prevista dell'uscita (un'allocazione sola
+          // invece di decine). Nessun effetto sul motore desktop.
+          try {
+            await engineCall(engine, hintOutputBytes(
+              engine,
+              virtualName,
+              useFastCopy
+                ? jobAudio.size * segment.duration / Math.max(0.001, jobAudio.duration || segment.duration)
+                : estimateExportBytes({ durationSeconds: segment.duration, bitrateKbps: jobBitrate, formatId: jobFormatId }),
+              memoryBudget.segmentBytes,
+            ), callTimeoutMs);
+          } catch (hintError) {
+            if (!hintError?.isTimeout) throw hintError;
+            if (lane.main) engineCrashed = true;
+            hintError.failedIndex = index;
+            throw hintError;
           }
-          const failed = new Error(
-            exportAbortRef.current
-              ? 'Export annullato.'
-              : describeFfmpegFailure(execError?.message) || `Il motore si è fermato alla parte ${index + 1}. Riprova: riparte da capo in pochi secondi.`,
-          );
-          failed.failedIndex = index;
-          throw failed;
-        }
+
+          // Avanzamento intra-segmento reale (secondi di output scritti da ffmpeg).
+          if (lane.main && !createdVirtualNames.includes(virtualName)) {
+            createdVirtualNames.push(virtualName);
+          }
+          try {
+            return await runFfmpeg(engine, args, {
+              durationSeconds: segment.duration,
+              onProgress,
+              maxOutputBytes: memoryBudget.segmentBytes,
+              // Motore aggiuntivo fermo (worker morto senza avvisi): dopo 30 s
+              // attivi senza avanzamento la parte passa al principale.
+              stallTimeoutMs: lane.main ? undefined : HELPER_STALL_TIMEOUT_MS,
+            });
+          } catch (execError) {
+            if (lane.main && !exportAbortRef.current) {
+              // Il worker è morto (OOM, abort wasm): va ricreato al prossimo uso.
+              engineCrashed = true;
+            }
+            const failed = new Error(
+              exportAbortRef.current
+                ? 'Export annullato.'
+                : describeFfmpegFailure(execError?.message) || `Il motore si è fermato alla parte ${index + 1}. Riprova: riparte da capo in pochi secondi.`,
+            );
+            failed.failedIndex = index;
+            throw failed;
+          }
+        };
+
+        let result = await runAttempt(activeFastCopy);
 
         if (exportAbortRef.current) {
           throw new Error('Export annullato.');
         }
 
+        // Se il taglio senza ricodifica è rifiutato dal muxer (es. M4A/MP2/WAV
+        // rinominato .mp3 o codec incompatibile), passa automaticamente alla
+        // conversione nel formato richiesto invece di interrompere l'export.
+        if (result.exitCode !== 0 && activeFastCopy && isFastCopyIncompatibleError(result.tailText)) {
+          console.warn('[ffmpeg] fastCopy non compatibile, passo alla conversione automatica:', result.tailText);
+          await safeDelete(engine, virtualName);
+          activeFastCopy = false;
+          activeSpeedKey = exportSpeedKey({ fastCopy: false, formatId: jobFormatId });
+          activeModeLabel = `${format.label}${format.bitrates.length ? ` ${jobBitrate}k` : ''}`;
+          const fallbackTotal = jobSegments.reduce(
+            (sum, seg) => sum + estimateExportBytes({ durationSeconds: seg.duration, bitrateKbps: jobBitrate, formatId: jobFormatId }),
+            0,
+          );
+          for (let rem = index; rem < jobSegments.length; rem += 1) {
+            assertOutputBudget(
+              estimateExportBytes({ durationSeconds: jobSegments[rem].duration, bitrateKbps: jobBitrate, formatId: jobFormatId }),
+              globalThis,
+              { totalBytes: fallbackTotal, partCount: jobSegments.length },
+            );
+          }
+          setStatusText(`Il file non supporta il taglio rapido: converto automaticamente in ${activeModeLabel}…`);
+          setExportDetail((previous) => (previous?.active ? { ...previous, modeLabel: activeModeLabel } : previous));
+          notify({
+            kind: 'info',
+            title: 'Passo alla conversione automatica',
+            detail: `Il contenuto del file non permette la copia diretta: esporto in ${activeModeLabel}.`,
+            duration: 6000,
+          });
+          result = await runAttempt(false);
+          if (exportAbortRef.current) {
+            throw new Error('Export annullato.');
+          }
+        }
+
         if (result.exitCode !== 0) {
           // Il segmento parziale resterebbe orfano nella FS: eliminalo subito.
           await safeDelete(engine, virtualName);
+          if (result.tailText) {
+            console.warn(`[ffmpeg] export parte ${index + 1} fallito (exit ${result.exitCode}):`, result.tailText);
+            setTechnicalLog(result.tailText.split('\n').filter(Boolean).slice(-2).join(' · ').slice(0, 240));
+          }
           const reason = describeFfmpegFailure(result.tailText);
           const failed = new Error(
             `Non sono riuscito a esportare la parte ${index + 1} in ${format.label}.${reason ? ` ${reason}` : ''}`,
@@ -3671,7 +3757,7 @@ export default function App() {
       // La velocità imparata resta quella di un motore: stime prudenti anche
       // quando il secondo motore non c'è (una sola parte, poca memoria).
       if (workedSeconds > 0 && !parallelUsed) {
-        rememberSpeed(speedKey, speedFactor(workedSeconds, workMs));
+        rememberSpeed(activeSpeedKey, speedFactor(workedSeconds, workMs));
       }
 
       let zipUrl = null;
@@ -3738,14 +3824,14 @@ export default function App() {
       );
       flashDone(
         `Fatto in ${elapsedLabel}: ${exportedParts.length} parti ${destMode === 'folder' ? 'nella cartella' : destMode === 'singles' ? 'scaricate' : 'nello ZIP'}`,
-        `${format.label}${jobFastCopy ? ' · qualità originale' : ''} · ${formatBytes(exportedParts.reduce((sum, part) => sum + (part.size || 0), 0))}`,
+        `${format.label}${activeFastCopy ? ' · qualità originale' : ''} · ${formatBytes(exportedParts.reduce((sum, part) => sum + (part.size || 0), 0))}`,
       );
       backgroundOutcomeRef.current = {
         title: `Taglio completato in ${elapsedLabel}`,
         artist: `${exportedParts.length} parti pronte · apri Audio Cutter`,
       };
       setTechnicalLog(
-        `Export ${format.id} ${jobFastCopy ? 'senza ricodifica' : format.bitrates.length ? `${jobBitrate}k` : 'lossless'}${jobFade ? ` fade ${jobFade}s` : ''} via ${destMode}${parallelUsed ? ' con 2 motori' : ''}: ${exportedParts.length} file, ${formatSpeedFactor(speedFactor(workedSeconds, workMs)) ?? '—'} tempo reale.`,
+        `Export ${format.id} ${activeFastCopy ? 'senza ricodifica' : format.bitrates.length ? `${jobBitrate}k` : 'lossless'}${!activeFastCopy && jobFade ? ` fade ${jobFade}s` : ''} via ${destMode}${parallelUsed ? ' con 2 motori' : ''}: ${exportedParts.length} file, ${formatSpeedFactor(speedFactor(workedSeconds, workMs)) ?? '—'} tempo reale.`,
       );
     } catch (error) {
       console.error(error);

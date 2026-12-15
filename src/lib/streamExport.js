@@ -101,7 +101,8 @@ export function adviseExportStrategy({
 /** Piccola cessione del thread per far respirare UI/GC tra un segmento e l'altro. */
 export function yieldToUI() {
   return new Promise((resolve) => {
-    if (typeof globalThis.requestIdleCallback === 'function') {
+    const hidden = globalThis.document?.visibilityState === 'hidden';
+    if (!hidden && typeof globalThis.requestIdleCallback === 'function') {
       globalThis.requestIdleCallback(() => resolve(), { timeout: 50 });
     } else {
       setTimeout(resolve, 0);

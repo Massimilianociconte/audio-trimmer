@@ -1,4 +1,5 @@
 import { normalizeExtension } from './segments.js';
+import { parseAdtsHeader, parseMp3Header } from './peaks.js';
 
 export const EXPORT_FORMATS = {
   m4a: {
@@ -201,11 +202,120 @@ export function buildExportArgs({
   return args;
 }
 
+const MP2_BITRATES = {
+  v1: [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0],
+  v2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+};
+const MPEG_SAMPLE_RATES = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+
+function asciiTag(bytes, start, length) {
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += String.fromCharCode(bytes[start + i] ?? 0);
+  }
+  return out;
+}
+
+function id3TagSize(bytes) {
+  if (!bytes || bytes.length < 10 || asciiTag(bytes, 0, 3) !== 'ID3') {
+    return 0;
+  }
+  const size = ((bytes[6] & 0x7f) << 21)
+    | ((bytes[7] & 0x7f) << 14)
+    | ((bytes[8] & 0x7f) << 7)
+    | (bytes[9] & 0x7f);
+  return 10 + size + ((bytes[5] & 0x10) ? 10 : 0);
+}
+
+function parseMp2Header(bytes, pos) {
+  if (!bytes || pos + 4 > bytes.length) return null;
+  const b1 = bytes[pos + 1];
+  const b2 = bytes[pos + 2];
+  if (bytes[pos] !== 0xff || (b1 & 0xe0) !== 0xe0) return null;
+  const version = (b1 >> 3) & 3;
+  const layer = (b1 >> 1) & 3;
+  if (version === 1 || layer !== 2) return null;
+  const bitrateIndex = b2 >> 4;
+  const rateIndex = (b2 >> 2) & 3;
+  if (bitrateIndex === 0 || bitrateIndex === 15 || rateIndex === 3) return null;
+  const kbps = (version === 3 ? MP2_BITRATES.v1 : MP2_BITRATES.v2)[bitrateIndex];
+  const sampleRate = MPEG_SAMPLE_RATES[version][rateIndex];
+  const padding = (b2 >> 1) & 1;
+  const length = Math.floor((144 * kbps * 1000) / sampleRate) + padding;
+  return length >= 24 ? { length } : null;
+}
+
+function scanFrameContainer(bytes, startOffset = 0) {
+  const limit = Math.min(bytes.length - 8, startOffset + 16384);
+  for (let pos = startOffset; pos < limit; pos += 1) {
+    if (bytes[pos] !== 0xff) continue;
+    const mp3 = parseMp3Header(bytes, pos);
+    if (mp3 && parseMp3Header(bytes, pos + mp3.length)) return 'mp3';
+    const adts = parseAdtsHeader(bytes, pos);
+    if (adts && parseAdtsHeader(bytes, pos + adts.length)) return 'adts';
+    const mp2 = parseMp2Header(bytes, pos);
+    if (mp2 && parseMp2Header(bytes, pos + mp2.length)) return 'mp2';
+  }
+  return null;
+}
+
+/**
+ * Riconosce il contenitore/codec reale dai primi byte del file (non
+ * dall'estensione, spesso rinominata: es. un M4A/WAV/MP2 salvato come .mp3).
+ * Ritorna 'mp3' | 'mp4' | 'adts' | 'wav' | 'ogg' | 'flac' | 'webm' | 'mp2' | null.
+ */
+export function detectAudioContainerFromBytes(bytes) {
+  if (!bytes || bytes.length < 12) {
+    return null;
+  }
+  if (asciiTag(bytes, 0, 4) === 'RIFF' && asciiTag(bytes, 8, 4) === 'WAVE') return 'wav';
+  if (asciiTag(bytes, 4, 4) === 'ftyp') return 'mp4';
+  if (asciiTag(bytes, 0, 4) === 'OggS') return 'ogg';
+  if (asciiTag(bytes, 0, 4) === 'fLaC') return 'flac';
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'webm';
+  const start = id3TagSize(bytes);
+  if (start >= bytes.length) {
+    return null;
+  }
+  return scanFrameContainer(bytes, start);
+}
+
+/**
+ * Legge al massimo 64 KB (+16 KB dopo un eventuale tag ID3v2 grande con
+ * copertina) per riconoscere il contenitore reale di un File/Blob. Non lancia.
+ */
+export async function detectAudioContainer(blob) {
+  try {
+    if (!blob || !(blob.size > 0) || typeof blob.slice !== 'function') {
+      return null;
+    }
+    const head = new Uint8Array(await blob.slice(0, Math.min(blob.size, 65536)).arrayBuffer());
+    const direct = detectAudioContainerFromBytes(head);
+    if (direct) {
+      return direct;
+    }
+    const id3End = id3TagSize(head);
+    if (id3End > 0 && id3End < blob.size && id3End + 16384 > head.length) {
+      const afterId3 = new Uint8Array(await blob.slice(id3End, Math.min(blob.size, id3End + 16384)).arrayBuffer());
+      return scanFrameContainer(afterId3, 0);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Formato di uscita in cui la sorgente si può tagliare SENZA ricodifica
  * (stesso codec/container), null se serve convertire.
+ * Se il contenitore reale è stato riconosciuto dai byte, prevale sull'estensione.
  */
-export function naturalCopyFormat(sourceExtension) {
+export function naturalCopyFormat(sourceExtension, detectedContainer = null) {
+  if (detectedContainer) {
+    if (detectedContainer === 'mp3') return 'mp3';
+    if (detectedContainer === 'mp4' || detectedContainer === 'adts') return 'm4a';
+    return null;
+  }
   const src = String(sourceExtension || '').toLowerCase();
   if (src === '.mp3') {
     return 'mp3';
@@ -216,19 +326,12 @@ export function naturalCopyFormat(sourceExtension) {
   return null;
 }
 
-export function canFastCopy({ formatId, sourceExtension }) {
+export function canFastCopy({ formatId, sourceExtension, detectedContainer = null }) {
   const format = getExportFormat(formatId);
   if (!format.supportsFastCopy) {
     return false;
   }
-  const src = String(sourceExtension || '').toLowerCase();
-  if (format.id === 'm4a') {
-    return ['.m4a', '.aac', '.mp4'].includes(src);
-  }
-  if (format.id === 'mp3') {
-    return ['.mp3'].includes(src);
-  }
-  return false;
+  return naturalCopyFormat(sourceExtension, detectedContainer) === format.id;
 }
 
 export function estimateExportBytes({ durationSeconds, bitrateKbps, formatId }) {
@@ -245,6 +348,20 @@ export function estimateExportBytes({ durationSeconds, bitrateKbps, formatId }) 
 }
 
 /**
+ * Riconosce gli errori del muxer/codec FFmpeg quando `-c:a copy` non è
+ * compatibile con il contenitore di uscita (es. M4A/MP2/WAV rinominato .mp3,
+ * oppure MP4 con codec non AAC). In questi casi si può ripiegare sulla
+ * ricodifica nel formato richiesto invece di far fallire l'export.
+ */
+export function isFastCopyIncompatibleError(logText) {
+  const text = String(logText ?? '');
+  if (!text) {
+    return false;
+  }
+  return /Invalid audio stream|Exactly one MP3 audio stream is required|Could not write header|codec not currently supported in container|Could not find tag for codec|Tag .* incompatible|Unsupported codec|malformed bitstream|Error muxing a packet/i.test(text);
+}
+
+/**
  * Traduce la coda del log FFmpeg in un messaggio comprensibile.
  * Ritorna '' se non riconosce la causa (resta il messaggio generico).
  */
@@ -258,6 +375,9 @@ export function describeFfmpegFailure(logText) {
   }
   if (/Cannot enlarge memory|out of memory|memory access out of bounds|Cannot allocate memory|OOM/i.test(text)) {
     return 'Memoria del browser esaurita: chiudi altre schede, aumenta il numero di parti o usa un file più leggero.';
+  }
+  if (isFastCopyIncompatibleError(text)) {
+    return 'Il formato interno del file non è compatibile con il taglio rapido senza ricodifica: scegli «Converti».';
   }
   if (/Invalid data found when processing input|moov atom not found|could not find codec parameters/i.test(text)) {
     return 'Il file sembra danneggiato o in un formato non supportato.';

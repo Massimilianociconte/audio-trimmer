@@ -212,8 +212,8 @@ it('waveform guards include compressed input copies in peak memory', () => {
  assert.equal(shouldUseNativePreview({sizeBytes:100*1024*1024,durationSeconds:594},iPad),true);
 });
 
-it('Android in modalità desktop (DeX/sito desktop) resta Android via UA-CH platform', () => {
-  // UA desktop senza "Android", ma Sec-CH-UA-Platform resta "Android".
+it('Android in modalità desktop (DeX/sito desktop) resta Android via UA-CH o puntatore/platform', () => {
+  // UA desktop senza "Android", con Sec-CH-UA-Platform "Android".
   const dexTablet = {
     navigator: {
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
@@ -224,6 +224,50 @@ it('Android in modalità desktop (DeX/sito desktop) resta Android via UA-CH plat
   };
   assert.equal(isAndroid(dexTablet), true);
   assert.equal(isMobileDevice(dexTablet), true);
+  // Galaxy Tab S8 in Chrome con "Sito desktop" (attivo di default sui tablet >= 10"):
+  // sia UA sia userAgentData.platform diventano "Linux", ma il puntatore primario è touch.
+  const tabS8DesktopSite = {
+    navigator: {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36',
+      userAgentData: { platform: 'Linux', mobile: false },
+      platform: 'Linux x86_64',
+      maxTouchPoints: 5,
+    },
+    matchMedia: (query) => ({ matches: String(query).includes('coarse') }),
+  };
+  assert.equal(isAndroid(tabS8DesktopSite), true);
+  assert.equal(isMobileDevice(tabS8DesktopSite), true);
+  // Tablet Android ARM con tastiera/trackpad collegati (pointer fine, platform aarch64 + touch).
+  const tabS8ArmKeyboard = {
+    navigator: {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/157.0.0.0 Safari/537.36',
+      userAgentData: { platform: 'Linux', mobile: false },
+      platform: 'Linux aarch64',
+      maxTouchPoints: 5,
+    },
+    matchMedia: (query) => ({ matches: query === '(any-pointer: coarse)' }),
+  };
+  assert.equal(isAndroid(tabS8ArmKeyboard), true);
+  // Un vero PC Linux x86_64 (anche con touchscreen) e ChromeOS NON diventano Android.
+  const linuxTouchLaptop = {
+    navigator: {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/157.0.0.0 Safari/537.36',
+      userAgentData: { platform: 'Linux', mobile: false },
+      platform: 'Linux x86_64',
+      maxTouchPoints: 10,
+    },
+    matchMedia: (query) => ({ matches: query === '(any-pointer: coarse)' }),
+  };
+  assert.equal(isAndroid(linuxTouchLaptop), false);
+  const chromebook = {
+    navigator: {
+      userAgent: 'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/157.0.0.0 Safari/537.36',
+      userAgentData: { platform: 'Chrome OS', mobile: false },
+      maxTouchPoints: 10,
+    },
+    matchMedia: () => ({ matches: true }),
+  };
+  assert.equal(isAndroid(chromebook), false);
   // Un vero desktop Windows con touchscreen NON diventa "mobile".
   const windowsTouch = {
     navigator: {
